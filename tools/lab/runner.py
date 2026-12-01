@@ -82,6 +82,9 @@ REPORT_HOLD_JOBS = ("train", "score-real", "nightly-real")
 TRAIN_TAG = "lab-train"  # the QUIET.lock line a running train job (the judgement) holds: the practice loop and the builders yield to it
 TRAIN_BEAT_S = 600.0  # ... refreshed this often (the fight loop reads a line over 2 h old as dead; the brief asks 30 minutes at most)
 INDEFINITE = 4102444800.0  # 2100-01-01: the backoff of a kind that raised an alert lasts until the alert file is removed
+RC_RESUME = 3  # a command that stopped to resume later (an exam or judgement stopped for the night, blocked or left incomplete: its work on disk is kept,
+#              "run it again to resume"); not a failure (2026-12-01: two such stops in a row at the night window held the judge for three days) ...
+RESUME_RETRY_S = 45 * 60.0  # ... the kind is tried again this long after (the night window, 03:10 to 03:45Z, is 35 minutes long)
 # Stopping the filler asks first: STOP in the block's folder makes `gen0.py emu` write its finished runs to the shards, start no new run and
 # end when the runs in flight have; the runner waits this long for that, then kills the Job Object as before. Only a block that wrote
 # FILLER_HONORED (a gen0.py that reads STOP) is waited for; an older one is killed at once. A hard kill used to lose every run finished
@@ -939,7 +942,8 @@ class Runner:
             return why
         until = self.state["backoff"].get(strategy or job, 0)  # a strategy that keeps failing backs off alone
         if time.time() < until:
-            return f"backing off after repeated failures until {utc(until)}"
+            why = (self.state.get("backoff_why") or {}).get(strategy or job)  # a job that stopped to resume is not "repeated failures"
+            return f"{why} from {utc(until)}" if why else f"backing off after repeated failures until {utc(until)}"
         key = None if self.a.once else self.tree_once_key(job, strategy)  # a one-shot run is asked for by hand: the cadence is the rotation's
         if key:
             why = self.ran_on_tree(key, sha)
@@ -1483,7 +1487,10 @@ class Runner:
                 b["retry_after"] = time.time() + min(6 * 3600, 1800 * 2 ** (b["fails"] - 1))
                 st["tree_sha"] = None  # the tree's sources moved but its build did not: nothing may run on it
         self.account(run)  # before the streak: an alert names the job's duration
-        self.streak(run, rc)
+        if rc != 0 and self.stopped_to_resume(run):
+            self.defer_resume(run)  # not a failure: no streak, no alert; the kind waits out the night and is picked again
+        else:
+            self.streak(run, rc)
         if run.job in ("teacher", "student", "train"):
             self.run_loop_tick()
         c["jobs_done"][run.job] = c["jobs_done"].get(run.job, 0) + (1 if rc == 0 else 0)
@@ -1512,6 +1519,7 @@ class Runner:
         streak = st.setdefault("fail_streak", {})
         recent = st.setdefault("fail_recent", {})
         key = (run.data.get("params") or {}).get("strategy") or run.job  # a strategy that keeps failing backs off alone
+        (st.get("backoff_why") or {}).pop(key, None)  # a success or a real failure: the backoff reads as before
         if rc == 0:
             streak[key] = 0
             recent.pop(key, None)
@@ -1523,6 +1531,26 @@ class Runner:
             self.raise_alert(key, run.job != "presort")
         alerts.record_failure(st, key, run.name, rc, run.data.get("wall_secs", 0))  # a failure that is not the second in a row still counts for the day's
         self.service_alerts(force=True)
+
+    @staticmethod
+    def stopped_to_resume(run: Run) -> bool:
+        """True when the job ended non-zero only because its commands exited RC_RESUME (3): an exam or judgement stopped for the night, blocked
+        or left incomplete, whose work on disk is kept ("run it again to resume"; rl/gen0.py promote, rl/fight_exam.py). Not a failure: the
+        two-in-a-row rule does not see it. On 2026-11-28 v10's judgement was stopped by the night window at 03:10Z (rc 3 after 30 minutes),
+        tried again at once and refused by the same window (rc 3 after 6 seconds): two "failures" in a row, the alert, the judge held three days."""
+        rcs = [v.get("rc") for s in run.data.get("steps", []) for v in (s.get("cmds") or {}).values()
+               if isinstance(v, dict) and v.get("status") == "failed"]
+        return bool(rcs) and all(r == RC_RESUME for r in rcs)
+
+    def defer_resume(self, run: Run) -> None:
+        """A job that stopped to resume: its kind waits RESUME_RETRY_S (the night window has passed by then) and is picked again; the streak,
+        the failure counts and the alerts are untouched. `unavailable` says so instead of "backing off after repeated failures"."""
+        st = self.state
+        key = (run.data.get("params") or {}).get("strategy") or run.job
+        until = time.time() + RESUME_RETRY_S
+        st["backoff"][key] = until
+        st.setdefault("backoff_why", {})[key] = "stopped to resume (the work on disk is kept); tried again"
+        self.log(f"{key}: {run.name} stopped to resume (its command exited {RC_RESUME}: the work on disk is kept); not a failure, tried again from {utc(until)}")
 
     def raise_alert(self, key: str, blocks: bool) -> None:
         """Write LAB/alerts/<key>.txt for the two failures in `fail_recent`, hold the kind while it stands (`blocks`) and say so once in the log."""

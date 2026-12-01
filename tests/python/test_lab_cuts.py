@@ -106,6 +106,31 @@ class AlertTests(Case):
         self.assertEqual(self.log(r).count("ALERT fights:"), 1)  # said once, however often the pick looks
         self.assertIn("no longer picked until LAB/alerts/fights.txt is removed by hand", self.log(r))
 
+    def test_a_job_that_stopped_to_resume_is_not_a_failure(self):
+        """A command that exits 3 (an exam or judgement stopped for the night, blocked or left incomplete: its work on disk is kept) raises no
+        alert however often in a row; the kind waits RESUME_RETRY_S and is picked again. 2026-12-01: v10's judgement, stopped by the night window
+        and refused by it six seconds later, counted as two failures and held the judge for three days."""
+        self.failing(code="print('stopped: night-window'); import sys; sys.exit(3)")
+        r = self.runner()
+        for _ in range(3):
+            r.execute(r.new_run("fights", "abc"))
+        self.assertFalse(al.alert_path(r.lab.root, "fights").exists())  # three in a row: no alert
+        self.assertEqual(r.state.get("fail_streak", {}).get("fights", 0), 0)
+        why = r.unavailable("fights", "abc")
+        self.assertIn("stopped to resume", why)
+        self.assertNotIn("repeated failures", why)
+        self.assertAlmostEqual(r.state["backoff"]["fights"], time.time() + rn.RESUME_RETRY_S, delta=60)
+        self.assertIn("not a failure, tried again from", self.log(r))
+        r.state["backoff"]["fights"] = time.time() - 1  # the wait is over
+        self.assertIsNone(r.unavailable("fights", "abc"))
+        self.failing()  # a real failure after it counts as before
+        r.execute(r.new_run("fights", "abc"))
+        self.assertIsNone(r.unavailable("fights", "abc"))
+        self.assertFalse(al.alert_path(r.lab.root, "fights").exists())
+        r.execute(r.new_run("fights", "abc"))
+        self.assertTrue(al.alert_path(r.lab.root, "fights").exists())  # the second real failure in a row raises the alert
+        self.assertIn("repeated failures", r.unavailable("fights", "abc"))
+
     def test_a_fights_strategy_is_stopped_alone(self):
         self.failing()
         r = self.runner()
