@@ -111,6 +111,48 @@ class PureTests(unittest.TestCase):
         self.assertEqual(gl.clean("D:/spireline/referee/gym-loop"), "D:/spireline/referee/gym-loop")
 
 
+class StampCappedTests(unittest.TestCase):
+    """`stamp_capped`: a bare capped row (no engine) gets a stamped copy on THIS engine unless the key has a row on an engine that counts."""
+
+    TASKS = [("a3-v1", "s1", 0, "act3-boss", {}), ("a3-v1", "s2", 0, "act3-boss", {})]
+    LITE = {"s1": {"hp": 50, "cell": "act3-boss1-80", "stratum": "own"}, "s2": {"hp": 40, "cell": "act3-boss1-73", "stratum": "own"}}
+
+    def games(self, d: Path, rows: list[dict]) -> Path:
+        p = d / "games.jsonl"
+        p.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8", newline="\n")
+        return p
+
+    def test_a_row_stamped_on_another_engine_does_not_stop_the_stamp_on_this_one(self):
+        """2026-12-01 to 12-05: two starts of v10's arrival exam, capped (a SnapshotError) and stamped before a rebuild, were asked at every
+        try on the new engine, capped again and never stamped: the exam never completed. A row on an engine the caller does not read is no row."""
+        bare = {"start": "s1", "j": 0, "capped": True, "cap_reason": "error: SnapshotError: potions.max_slots: 8", "arm": "a3-v1"}
+        old = {**bare, "engine": "old000000000", "config": "a3-v1", "won": False, "stamped": "a capped row without the game's fields: a loss on this engine"}
+        with tempfile.TemporaryDirectory() as td:
+            g = self.games(Path(td), [bare, old, bare])
+            self.assertEqual(gl.stamp_capped(g, self.TASKS, self.LITE, "new000000000", "a3-v1"), 1)
+            rows = fg.read_jsonl(g)
+            last = rows[-1]
+            self.assertEqual((last["engine"], last["config"], last["won"], last["start_hp"], last["end_hp"], last["cell"]), ("new000000000", "a3-v1", False, 50, 0, "act3-boss1-80"))
+            self.assertEqual(len(rows), 4)
+            self.assertEqual(gl.stamp_capped(g, self.TASKS, self.LITE, "new000000000", "a3-v1"), 0)  # stamped once
+            self.assertEqual(len(fg.read_jsonl(g)), 4)
+
+    def test_the_gate_counts_the_old_engines_its_identity_check_passed(self):
+        bare = {"start": "s2", "j": 0, "capped": True, "cap_reason": "deadline", "arm": "a3-v1"}
+        old = {**bare, "engine": "old000000000", "config": "a3-v1", "won": False, "stamped": "x"}
+        with tempfile.TemporaryDirectory() as td:
+            g = self.games(Path(td), [bare, old])
+            self.assertEqual(gl.stamp_capped(g, self.TASKS, self.LITE, "new000000000", "a3-v1", engines={"new000000000", "old000000000"}), 0)
+            self.assertEqual(gl.stamp_capped(g, self.TASKS, self.LITE, "new000000000", "a3-v1"), 1)
+
+    def test_a_key_outside_the_tasks_or_a_played_row_is_not_stamped(self):
+        bare = {"start": "s9", "j": 0, "capped": True, "cap_reason": "deadline"}
+        played = {"start": "s1", "j": 0, "engine": "new000000000", "config": "a3-v1", "won": True, "capped": False}
+        with tempfile.TemporaryDirectory() as td:
+            g = self.games(Path(td), [bare, played, {"start": "s1", "j": 0, "capped": True, "cap_reason": "x"}])
+            self.assertEqual(gl.stamp_capped(g, self.TASKS, self.LITE, "new000000000", "a3-v1"), 0)
+
+
 class GatePairTests(unittest.TestCase):
     """Stage 1's rotating pair (PROMOTION_RULE v2, D43): no games, the pure parts and the gate with its games faked."""
 

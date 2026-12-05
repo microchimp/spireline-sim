@@ -1500,20 +1500,25 @@ def exam_play(loop: Loop, who: str, who_dir: Path, games: Path, starts_file: Pat
         return None
     loop.log(f"gate {who}: {len(tasks)} exam games on {len(lite)} starts under {cfg} (draws {js[0] if js else 0}-{js[-1] if js else draws - 1})")
     stopped = play_tasks(loop, tasks, games, who_dir, procs, k, rule["prior"], f"gate-{who}", steps="fight_exam:exam_game_steps", daemon=daemon)
-    n = stamp_capped(games, tasks, lite, eng, cfg)
+    n = stamp_capped(games, tasks, lite, eng, cfg, engines={eng, *ok})  # the rows `done` read: this engine and the old ones the identity check passed
     if n:
         loop.log(f"gate {who}: {n} capped game{'s' if n > 1 else ''} (an engine fault, a hang or a dead worker) counted as lost on engine {eng}")
     return stopped
 
 
-def stamp_capped(games: Path, tasks: list, lite: dict, eng: str, cfg: str) -> int:
+def stamp_capped(games: Path, tasks: list, lite: dict, eng: str, cfg: str, engines: set[str] | frozenset[str] | None = None) -> int:
     """A game the lockstep's guard capped (an engine fault, a hang past the deadline, a dead worker) is written without the game's own fields:
     no engine, no config, no start HP. It is a lost game of this engine (`capped: lost`): append a copy with those fields (start HP from the
     start's record, end HP 0, `stamped`) so the pairing and the HP reading count it and the game is not played again at every gate (the last
-    row of a key wins; the bare row stays). Only the keys of `tasks` that have no row on an engine are stamped. Returns how many."""
+    row of a key wins; the bare row stays). Only the keys of `tasks` that have no row on an engine that counts are stamped: `engines`, the
+    tags whose rows the caller reads as done (default this one; the gate adds the old engines its identity check passed). A row on another
+    engine is no row: before 2026-12-05 any engine's row stopped the stamp, so a start stamped before a rebuild (the engine tag is the DLL's
+    hash) was asked again at every try of v10's arrival exam, capped again (a SnapshotError: the start cannot be loaded) and never stamped
+    on the new engine; the judgement looped every 45 minutes from 12-01 04:59Z to 12-05. Returns how many."""
     want = {(t[1], int(t[2])) for t in tasks}
+    counts = frozenset(engines) if engines else frozenset({eng})
     rows = fg.read_jsonl(games)
-    have = {(r["start"], int(r["j"])) for r in rows if r.get("engine") and "start" in r and "j" in r}
+    have = {(r["start"], int(r["j"])) for r in rows if r.get("engine") in counts and "start" in r and "j" in r}
     add = []
     for r in rows:
         if "start" not in r or "j" not in r or r.get("engine") or not r.get("capped"):
