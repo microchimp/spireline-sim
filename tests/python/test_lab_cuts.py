@@ -131,6 +131,37 @@ class AlertTests(Case):
         self.assertTrue(al.alert_path(r.lab.root, "fights").exists())  # the second real failure in a row raises the alert
         self.assertIn("repeated failures", r.unavailable("fights", "abc"))
 
+    def test_a_resume_loop_raises_the_alert(self):
+        """RESUME_LOOP_MAX "stopped to resume" exits in a row, each within RESUME_SHORT_S, mean nothing is played between the tries: the alert is
+        raised and the kind held, as after two failures. 2026-12-01 to 12-05: v10's arrival exam asked the same two games at every try, 45 minutes
+        apart, for four days, and the runner (fixed the day before for the night-window case) let it."""
+        self.failing(code="print('stopped: incomplete'); import sys; sys.exit(3)")
+        r = self.runner()
+        for i in range(rn.RESUME_LOOP_MAX - 1):
+            r.execute(r.new_run("fights", "abc"))
+            self.assertFalse(al.alert_path(r.lab.root, "fights").exists(), i)
+        self.assertIn("stopped to resume", r.unavailable("fights", "abc"))
+        r.execute(r.new_run("fights", "abc"))
+        self.assertTrue(al.alert_path(r.lab.root, "fights").exists())
+        self.assertIn("the work does not resume by itself", self.log(r))
+        why = r.unavailable("fights", "abc")
+        self.assertIn("repeated failures", why)
+        self.assertNotIn("tried again from", why)
+        text = al.alert_path(r.lab.root, "fights").read_text(encoding="utf-8")
+        self.assertIn("rc=3", text)
+        self.assertEqual(r.state.get("resume_short", {}).get("fights"), None)
+
+    def test_a_long_resume_run_starts_the_loop_count_again(self):
+        """The night-window case: a long run stopped by the window, then a short refusal; neither is a loop."""
+        self.failing(code="print('stopped: night-window'); import sys; sys.exit(3)")
+        r = self.runner()
+        for i in range(rn.RESUME_LOOP_MAX * 2):
+            run = r.new_run("fights", "abc")
+            r.execute(run)
+            if i % 2 == 0:  # every other run is made long after the fact, as a run that played for an hour before the window stopped it
+                r.state["resume_short"]["fights"] = 0
+        self.assertFalse(al.alert_path(r.lab.root, "fights").exists())
+
     def test_a_fights_strategy_is_stopped_alone(self):
         self.failing()
         r = self.runner()

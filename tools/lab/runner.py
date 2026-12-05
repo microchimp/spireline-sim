@@ -84,6 +84,10 @@ TRAIN_BEAT_S = 600.0  # ... refreshed this often (the fight loop reads a line ov
 INDEFINITE = 4102444800.0  # 2100-01-01: the backoff of a kind that raised an alert lasts until the alert file is removed
 RC_RESUME = 3  # a command that stopped to resume later (an exam or judgement stopped for the night, blocked or left incomplete: its work on disk is kept,
 #              "run it again to resume"); not a failure (2026-12-01: two such stops in a row at the night window held the judge for three days) ...
+RESUME_LOOP_MAX = 6  # this many "stopped to resume" exits in a row, each shorter than RESUME_SHORT_S, mean nothing is played between the tries: the work
+#   does not resume, and the kind is held under an alert as after two failures (2026-12-01 04:59Z to 12-05: v10's arrival exam asked two games it could
+#   not count 130 times, 45 minutes apart, 10 seconds each; the night-window case is one long run and one short one)
+RESUME_SHORT_S = 120.0
 RESUME_RETRY_S = 45 * 60.0  # ... the kind is tried again this long after (the night window, 03:10 to 03:45Z, is 35 minutes long)
 # Stopping the filler asks first: STOP in the block's folder makes `gen0.py emu` write its finished runs to the shards, start no new run and
 # end when the runs in flight have; the runner waits this long for that, then kills the Job Object as before. Only a block that wrote
@@ -1520,6 +1524,8 @@ class Runner:
         recent = st.setdefault("fail_recent", {})
         key = (run.data.get("params") or {}).get("strategy") or run.job  # a strategy that keeps failing backs off alone
         (st.get("backoff_why") or {}).pop(key, None)  # a success or a real failure: the backoff reads as before
+        (st.get("resume_short") or {}).pop(key, None)
+        (st.get("resume_recent") or {}).pop(key, None)
         if rc == 0:
             streak[key] = 0
             recent.pop(key, None)
@@ -1547,6 +1553,20 @@ class Runner:
         the failure counts and the alerts are untouched. `unavailable` says so instead of "backing off after repeated failures"."""
         st = self.state
         key = (run.data.get("params") or {}).get("strategy") or run.job
+        secs = float(run.data.get("wall_secs") or 0)
+        short = st.setdefault("resume_short", {})
+        short[key] = short.get(key, 0) + 1 if secs < RESUME_SHORT_S else 0  # a long run played something: the count starts again
+        recent = st.setdefault("resume_recent", {})
+        recent[key] = [*(recent.get(key) or []), {"job": run.name, "rc": RC_RESUME, "secs": secs}][-2:]
+        if short[key] >= RESUME_LOOP_MAX:  # nothing is played between the tries: the work does not resume by itself
+            n = short.pop(key)
+            (st.get("backoff_why") or {}).pop(key, None)
+            st.setdefault("fail_streak", {})[key] = n
+            st.setdefault("fail_recent", {})[key] = recent.pop(key)
+            self.raise_alert(key, run.job != "presort")
+            self.log(f"ALERT {key}: {run.name} is the {n}th job in a row that stopped to resume within {RESUME_SHORT_S:.0f} s: nothing is played between "
+                     f"the tries, the work does not resume by itself; held until LAB/alerts/{alerts.alert_path(self.lab.root, key).name} is removed by hand")
+            return
         until = time.time() + RESUME_RETRY_S
         st["backoff"][key] = until
         st.setdefault("backoff_why", {})[key] = "stopped to resume (the work on disk is kept); tried again"
